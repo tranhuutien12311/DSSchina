@@ -1,0 +1,10 @@
+# Giao diện
+PySide6>=6.8
+# Tải video Douyin / TikTok (cập nhật thường xuyên bằng nút "Cập nhật bộ tải")
+yt-dlp
+# Nhận dạng giọng nói (GPU NVIDIA qua CTranslate2)
+faster-whisper>=1.1
+huggingface_hub>=0.25
+# Thư viện CUDA 12 cho faster-whisper trên Windows
+nvidia-cublas-cu12
+nvidia-cudnn-cu12>=9,<10

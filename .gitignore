@@ -1,0 +1,31 @@
+# Môi trường Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Cài đặt người dùng / khoá API — KHÔNG BAO GIỜ commit
+settings.json
+*.key
+.env
+cookies.txt
+*cookies*.txt
+
+# Công cụ & model tải về lúc chạy
+bin/
+models/
+ffmpeg*.zip
+
+# Đóng gói
+build/
+dist/
+*.spec
+
+# Đầu ra thử nghiệm
+*.mp4
+*.mp3
+*.srt
+*.wav
+
+# Thư mục riêng của người dùng
+Claude outputs/

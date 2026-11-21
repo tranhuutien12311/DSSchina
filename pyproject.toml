@@ -1,0 +1,9 @@
+[project]
+name = "dsschina"
+version = "0.1.0"
+description = "Tải video Douyin/TikTok và xuất phụ đề SRT (dùng cá nhân)"
+requires-python = ">=3.13"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

@@ -1,0 +1,82 @@
+# DSSchina — Phần mềm tải video Douyin/TikTok + xuất SRT đa ngôn ngữ
+
+> File này là bản giao việc cho Claude Code. Đọc hết trước khi làm.
+
+## Quy tắc làm việc (bắt buộc)
+1. Phần mềm dùng **cá nhân**, không phát hành.
+2. **Chưa code khi chưa được người dùng duyệt.** Trước mỗi phần lớn, trình bày ngắn cách làm và chờ chữ "duyệt".
+3. Chỗ nào chưa rõ thì **hỏi lại**, không tự đoán.
+4. Giao tiếp và giao diện bằng **tiếng Việt**.
+5. Làm từng phần, xong phần nào gửi người dùng chạy thử phần đó.
+6. **Không bao giờ ghi API key vào mã nguồn** hay file cấu hình đi kèm code. Key do người dùng nhập trong màn Cài đặt, lưu cục bộ (ví dụ `%APPDATA%/DSSchina/settings.json`), thêm vào `.gitignore`.
+
+## Mục tiêu
+App desktop Windows: dán 1 link Douyin hoặc TikTok → chọn tải **MP4**, **MP3** và/hoặc **xuất SRT** (mỗi ngôn ngữ một file riêng).
+Yêu cầu: giao diện dễ dùng, clean code, xử lý nhanh, dễ cập nhật và bảo trì lâu dài.
+
+## Môi trường máy người dùng (đã kiểm tra)
+- Windows 11 (10.0.26100), ổ C trống ~175 GB
+- GPU **NVIDIA RTX 3060 12 GB** (driver 610.88) → chạy được Whisper large-v3
+- Python 3.13.17 (đã có trên PATH, có `py`), Node.js v26, VS Code
+- Môi trường ảo của dự án: `.venv` → chạy app: `.venv\Scripts\python.exe -m app`
+- Có git 2.56.1
+- **Chưa có ffmpeg** → app tự tải ffmpeg portable (bản yt-dlp/FFmpeg-Builds) vào `%LOCALAPPDATA%\DSSchina\bin`
+- Người dùng đăng nhập Douyin bằng **Edge**
+- Thư mục dự án: `C:\Users\Administrator\Desktop\DSSchina`
+
+## Công nghệ đã chốt
+| Phần | Chọn |
+|---|---|
+| Ngôn ngữ / UI | Python + **PySide6** (Qt), giao diện tiếng Việt, sáng/tối |
+| Tải video | **yt-dlp** (Douyin + TikTok), có nút "Cập nhật bộ tải" trong app. Ô chọn chất lượng: Cao nhất (mặc định) / 1080p / 720p / 540p — không có đúng mức thì lấy mức gần nhất thấp hơn. Douyin cần cookie đọc từ **Edge** (phải đóng Edge nếu bị khoá file); dự phòng chọn file `cookies.txt` trong Cài đặt. Dự phòng xa hơn: bộ parse Douyin riêng nếu yt-dlp hỏng |
+| Âm thanh | **ffmpeg**: xuất MP3, tách audio 16 kHz mono cho nhận dạng giọng |
+| Giọng nói → chữ | **faster-whisper** chạy GPU, tự chọn model theo VRAM (máy này: large-v3) |
+| Chữ trên hình → chữ | **PaddleOCR** GPU, lấy mẫu vùng phụ đề ~2–3 khung/giây, gộp khung giống nhau liên tiếp để ra mốc thời gian |
+| Dịch | Kiểu plugin, thứ tự: **Gemini API gói miễn phí** (mặc định) → **Google Dịch miễn phí** (deep-translator) khi chưa có key hoặc hết lượt. Để sẵn OpenAI và Claude trong Cài đặt |
+| Hàng đợi | QThreadPool chạy nền, UI không bị treo; thiết kế sẵn để sau thêm nhiều link |
+| Đóng gói | PyInstaller → `.exe`; model AI tải về ở lần chạy đầu |
+
+## Chế độ SRT
+- **Tự động** (mặc định): ưu tiên giọng nói; nếu video ít lời thoại thì chuyển sang OCR chữ trên hình
+- **Giọng nói**
+- **Chữ trên hình**
+
+## Dịch theo ngữ cảnh
+- Gửi cho AI: tiêu đề video + các dòng phụ đề **đánh số** → AI trả đúng số dòng, giữ nguyên mốc thời gian.
+- Video dài: chia lô, các lô gối nhau vài dòng để giữ ngữ cảnh.
+- Có bảng thuật ngữ (glossary) cho tên riêng để dịch nhất quán.
+- Gemini free: người dùng tự tạo key ở Google AI Studio (không cần thẻ). Có giới hạn lượt/phút và lượt/ngày → xử lý lỗi hết lượt bằng cách tự chuyển sang Google Dịch và báo trên UI.
+
+## Đầu ra
+- `tieu-de.mp4`, `tieu-de.mp3`
+- `tieu-de.zh.srt`, `tieu-de.vi.srt`, `tieu-de.en.srt`, … (mỗi ngôn ngữ một file)
+- Tên file được làm sạch ký tự không hợp lệ trên Windows.
+
+## Cấu trúc thư mục
+```
+app/
+  ui/          giao diện, không chứa logic
+  core/        hàng đợi tác vụ, điều phối luồng
+  services/    downloader, audio, transcriber, ocr, translator, srt_writer
+  config/      cài đặt người dùng (JSON, lưu ngoài mã nguồn)
+tests/
+```
+Nguyên tắc: UI chỉ gọi `core`; `core` gọi `services`; mỗi service có interface rõ ràng để dễ thay thế (ví dụ đổi bộ dịch, đổi bộ tải).
+
+## Luồng hoạt động
+1. Dán link → nhận diện nền tảng (Douyin / TikTok)
+2. Tick chọn: MP4 / MP3 / SRT (+ chọn chế độ SRT và các ngôn ngữ cần dịch)
+3. Tải video (yt-dlp) → nếu cần MP3: ffmpeg chuyển đổi
+4. Nếu cần SRT: tách audio → Whisper (và/hoặc OCR) → SRT gốc
+5. Dịch sang từng ngôn ngữ đã chọn → mỗi ngôn ngữ ghi một file SRT
+6. Hiện tiến độ từng bước, nút mở thư mục kết quả
+
+## Thứ tự làm (giao từng phần cho người dùng thử)
+1. Khung app + tải **MP4/MP3** + phụ đề gốc từ **giọng nói** (Whisper) — người dùng yêu cầu làm SRT ngay ở phần 1
+2. (đã gộp vào phần 1)
+3. **Dịch** AI (Gemini → Google Dịch)
+4. Phụ đề từ **chữ trên hình** (OCR)
+5. Đóng gói **.exe**
+
+## Để sau
+- Dán nhiều link một lần (hàng đợi đã thiết kế sẵn)
