@@ -20,7 +20,21 @@ def no_status(_: str) -> None:
 
 
 class UserError(Exception):
-    """Lỗi có lời giải thích tiếng Việt, hiện thẳng cho người dùng."""
+    """Lỗi có lời giải thích tiếng Việt, hiện thẳng cho người dùng.
+
+    `detail`: thông báo kỹ thuật gốc (hiện ở mục "Chi tiết kỹ thuật").
+    `code`: mã để giao diện đưa ra nút xử lý phù hợp, ví dụ "edge_locked".
+    """
+
+    def __init__(self, message: str, detail: str = "", code: str = "") -> None:
+        super().__init__(message)
+        self.detail = detail
+        self.code = code
+
+
+# Mã lỗi dùng chung giữa service và giao diện
+ERR_EDGE_LOCKED = "edge_locked"
+ERR_EDGE_DECRYPT = "edge_decrypt"
 
 
 class Cancelled(Exception):

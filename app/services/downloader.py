@@ -7,7 +7,8 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from app.services.common import (
-    CancelToken, Cancelled, ProgressFn, StatusFn, UserError, no_progress, no_status,
+    ERR_EDGE_DECRYPT, ERR_EDGE_LOCKED, CancelToken, Cancelled, ProgressFn, StatusFn, UserError,
+    no_progress, no_status,
 )
 from app.services.ffmpeg import FfmpegManager
 from app.services.platform import Platform
@@ -96,27 +97,32 @@ def build_options(request: DownloadRequest, ffmpeg_dir: Path | None) -> dict[str
     return opts
 
 
-def explain_error(message: str, request: DownloadRequest) -> str:
-    """Đổi lỗi kỹ thuật của yt-dlp thành lời giải thích tiếng Việt."""
+def explain_error(message: str, request: DownloadRequest) -> UserError:
+    """Đổi lỗi kỹ thuật của yt-dlp thành lỗi có lời giải thích tiếng Việt."""
     low = message.lower()
     using_edge = request.platform is Platform.DOUYIN and request.cookies.source == "edge"
+
+    def err(text: str, code: str = "") -> UserError:
+        return UserError(text, detail=message, code=code)
+
     if using_edge and ("could not copy" in low or "permission denied" in low or "database is locked" in low):
-        return ("Không đọc được cookie của Edge vì Edge đang mở và khoá file cookie.\n"
-                "Hãy đóng hết cửa sổ Edge (kể cả Edge chạy nền ở khay hệ thống) rồi bấm Tải lại.\n"
-                "Hoặc vào Cài đặt → chọn file cookies.txt.")
+        return err("Không đọc được cookie của Edge vì Edge đang chạy và khoá file cookie.\n"
+                   "Edge vẫn có thể chạy ngầm dù bạn đã tắt hết cửa sổ.", ERR_EDGE_LOCKED)
     if using_edge and ("dpapi" in low or "decrypt" in low or "app-bound" in low or "app bound" in low):
-        return ("Không giải mã được cookie của Edge (Edge bản mới mã hoá cookie).\n"
-                "Hãy vào Cài đặt → chọn “File cookies.txt” và xuất cookie douyin.com bằng extension.")
+        return err("Không giải mã được cookie của Edge (Edge bản mới mã hoá cookie).\n"
+                   "Hãy vào Cài đặt → chọn “File cookies.txt” và xuất cookie douyin.com bằng extension.",
+                   ERR_EDGE_DECRYPT)
     if "fresh cookies" in low or ("cookie" in low and request.platform is Platform.DOUYIN):
-        return ("Douyin yêu cầu cookie mới.\n"
-                "Mở douyin.com trên Edge (đăng nhập càng tốt), xem 1 video, đóng Edge rồi bấm Tải lại.")
+        return err("Douyin từ chối vì cookie chưa đủ mới.\n"
+                   "Mở douyin.com trên Edge (đăng nhập càng tốt), xem 1 video, đóng Edge rồi bấm Tải lại.\n"
+                   "Nếu vẫn lỗi: bấm “Cập nhật bộ tải”, hoặc dùng file cookies.txt trong Cài đặt.")
     if "unsupported url" in low:
-        return "Link này không được hỗ trợ. Hãy dán link video Douyin hoặc TikTok."
+        return err("Link này không được hỗ trợ. Hãy dán link video Douyin hoặc TikTok.")
     if any(k in low for k in ("404", "not available", "unavailable", "private", "removed", "deleted")):
-        return "Video không tồn tại, đã bị xoá hoặc đang để riêng tư."
+        return err("Video không tồn tại, đã bị xoá hoặc đang để riêng tư.")
     if any(k in low for k in ("timed out", "connection", "network", "getaddrinfo", "ssl")):
-        return f"Lỗi mạng khi tải video. Kiểm tra kết nối rồi thử lại.\nChi tiết: {message}"
-    return f"Không tải được video.\nChi tiết: {message}\nThử bấm “Cập nhật bộ tải” rồi tải lại."
+        return err("Lỗi mạng khi tải video. Kiểm tra kết nối rồi thử lại.")
+    return err("Không tải được video.\nThử bấm “Cập nhật bộ tải” rồi tải lại.")
 
 
 class _YtdlpLogger:
@@ -180,7 +186,7 @@ class YtDlpDownloader:
         except Exception as exc:  # yt-dlp và bộ đọc cookie ném nhiều loại lỗi khác nhau
             if cancel.cancelled:
                 raise Cancelled() from exc
-            raise UserError(explain_error(str(exc), request)) from exc
+            raise explain_error(str(exc), request) from exc
 
         if info is None:
             raise UserError("Bộ tải không trả về thông tin video.")

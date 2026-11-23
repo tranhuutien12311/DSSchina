@@ -23,6 +23,14 @@ def test_invalid_values_and_unknown_keys(tmp_path):
     assert s.theme == "light" and s.quality == "best"
 
 
+def test_translation_defaults_and_key_hidden(tmp_path):
+    s = Settings(gemini_key="SECRET-123", translate_to=["vi", "xx", "en"], translator="bogus")
+    assert s.translate_to == ["vi", "en"] and s.translator == "gemini"
+    assert "SECRET" not in repr(s)
+    assert s.api_key("gemini") == "SECRET-123" and s.api_key("google") == ""
+    assert Settings().translate_to == ["vi"]
+
+
 def test_corrupt_file_gives_defaults(tmp_path):
     path = tmp_path / "settings.json"
     path.write_text("{not json", encoding="utf-8")

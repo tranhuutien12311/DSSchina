@@ -1,7 +1,15 @@
-"""Giọng nói → chữ bằng faster-whisper (GPU nếu có)."""
+"""Giọng nói → chữ bằng faster-whisper (GPU nếu có).
+
+Ba lớp bảo vệ chất lượng:
+- CHÍNH XÁC: large-v3, beam search, khoá ngôn ngữ cả video, lọc câu bịa và câu model không chắc.
+- ĐẦY ĐỦ: sau lượt chính, dò các đoạn có tiếng người (VAD) mà chưa có phụ đề và nhận dạng lại
+  riêng từng đoạn; báo tỉ lệ phủ.
+- RÕ RÀNG: chia dòng theo mốc thời gian từng chữ (xem subtitle_format).
+"""
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -12,11 +20,21 @@ from app.services import gpu
 from app.services.common import (
     CancelToken, ProgressFn, StatusFn, UserError, no_progress, no_status,
 )
+from app.services.speech_coverage import SAMPLE_RATE, Interval, insert_rescued, speech_regions, uncovered
 from app.services.srt_writer import Segment
+from app.services.subtitle_format import Word, split_long_segment
 
-# Gợi ý cho Whisper viết chữ Trung giản thể và có dấu câu
-_ZH_PROMPT = "以下是普通话的句子，使用简体中文，并带有标点符号。"
+# KHÔNG dùng initial_prompt: thử trên video thật, ở đoạn nhạc không lời Whisper in lại chính
+# câu gợi ý thành phụ đề ("并 / 带有标点 / 符 / 号。"). Chữ phồn thể được đổi sang giản thể sau.
 _GPU_ERROR_HINTS = ("cuda", "cublas", "cudnn", "dll", "gpu", "device")
+
+WHISPER_MODELS = {
+    "large-v3": "Systran/faster-whisper-large-v3",
+    "large-v3-turbo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+    "medium": "Systran/faster-whisper-medium",
+}
+DEFAULT_MODEL = "large-v3"
+MAX_RESCUE_CLIPS = 60  # giới hạn số đoạn nhận dạng bù để video dài không chạy quá lâu
 
 
 @dataclass(frozen=True)
@@ -27,7 +45,7 @@ class ModelChoice:
 
     @property
     def repo_id(self) -> str:
-        return f"Systran/faster-whisper-{self.name}"
+        return WHISPER_MODELS[self.name]
 
     @property
     def label(self) -> str:
@@ -35,26 +53,30 @@ class ModelChoice:
         return f"Whisper {self.name} ({where}, {self.compute_type})"
 
 
-def choose_model(cuda_devices: int, vram_mb: int | None) -> ModelChoice:
-    """Chọn model theo VRAM. RTX 3060 12 GB → large-v3 float16."""
+def choose_model(cuda_devices: int, vram_mb: int | None, wanted: str = DEFAULT_MODEL) -> ModelChoice:
+    """Model người dùng chọn, cách chạy theo VRAM. RTX 3060 12 GB → float16."""
+    name = wanted if wanted in WHISPER_MODELS else DEFAULT_MODEL
     if cuda_devices > 0:
         if vram_mb is None or vram_mb >= 8000:
-            return ModelChoice("large-v3", "cuda", "float16")
+            return ModelChoice(name, "cuda", "float16")
         if vram_mb >= 4500:
-            return ModelChoice("large-v3", "cuda", "int8_float16")
+            return ModelChoice(name, "cuda", "int8_float16")
         return ModelChoice("medium", "cuda", "int8_float16")
-    return ModelChoice("medium", "cpu", "int8")
+    return ModelChoice("medium" if name == "large-v3" else name, "cpu", "int8")
 
 
 @dataclass
 class Transcript:
     language: str
     segments: list[Segment] = field(default_factory=list)
+    speech: list[Interval] = field(default_factory=list)  # các đoạn có tiếng người (để tính độ phủ)
+    rescued: int = 0                # số dòng tìm thêm được ở lượt quét bù
 
 
 class Transcriber(Protocol):
-    def transcribe(self, wav: Path, language: str | None = None, on_progress: ProgressFn = no_progress,
-                   on_status: StatusFn = no_status, cancel: CancelToken | None = None) -> Transcript: ...
+    def transcribe(self, wav: Path, language: str | None = None, model: str = DEFAULT_MODEL,
+                   on_progress: ProgressFn = no_progress, on_status: StatusFn = no_status,
+                   cancel: CancelToken | None = None) -> Transcript: ...
 
 
 class WhisperTranscriber:
@@ -67,11 +89,14 @@ class WhisperTranscriber:
         self._loaded: ModelChoice | None = None
 
     # ---------- public ----------
-    def transcribe(self, wav: Path, language: str | None = None, on_progress: ProgressFn = no_progress,
-                   on_status: StatusFn = no_status, cancel: CancelToken | None = None) -> Transcript:
+    def transcribe(self, wav: Path, language: str | None = None, model: str = DEFAULT_MODEL,
+                   on_progress: ProgressFn = no_progress, on_status: StatusFn = no_status,
+                   cancel: CancelToken | None = None) -> Transcript:
         cancel = cancel or CancelToken()
         with self._lock:
-            choice = self._loaded or choose_model(gpu.cuda_device_count(), gpu.nvidia_vram_mb())
+            choice = choose_model(gpu.cuda_device_count(), gpu.nvidia_vram_mb(), model)
+            if self._loaded is not None and self._loaded.name == choice.name:
+                choice = self._loaded  # giữ cách chạy đang dùng (có thể đã chuyển sang CPU)
             try:
                 return self._run(choice, wav, language, on_progress, on_status, cancel)
             except UserError:
@@ -89,30 +114,79 @@ class WhisperTranscriber:
     def _run(self, choice: ModelChoice, wav: Path, language: str | None, on_progress: ProgressFn,
              on_status: StatusFn, cancel: CancelToken) -> Transcript:
         model = self._load(choice, on_progress, on_status, cancel)
-        on_status(f"Nhận dạng bằng {choice.label}…")
         on_progress(None)
-        segments_iter, info = model.transcribe(
-            load_wav16k(wav),
+        audio = load_wav16k(wav)
+        total = len(audio) / SAMPLE_RATE
+        if language is None:
+            # Nhận diện một lần rồi khoá cho cả video (video Douyin vẫn có thể thoại tiếng Anh)
+            language, prob, _ = model.detect_language(audio)
+            on_status(f"Ngôn ngữ nhận diện: {language} (độ chắc {prob:.0%})")
+        on_status(f"Nhận dạng bằng {choice.label}…")
+
+        def main_progress(t: float) -> None:
+            if total:
+                on_progress(min(90.0, t * 90 / total))
+
+        segments = self._recognize(model, audio, language, 0.0, False, main_progress, cancel)
+
+        # ---- ĐẦY ĐỦ: tìm chỗ có tiếng người mà chưa có phụ đề ----
+        on_status("Kiểm tra độ đầy đủ: dò các đoạn có tiếng người…")
+        regions = speech_regions(audio)
+        holes = uncovered(regions, segments)[:MAX_RESCUE_CLIPS]
+        rescued: list[Segment] = []
+        if holes:
+            on_status(f"Có {len(holes)} đoạn có tiếng người chưa có phụ đề → nhận dạng lại riêng từng đoạn…")
+            for i, (start, end) in enumerate(holes):
+                cancel.check()
+                a = max(0.0, start - 0.3)
+                b = min(total, max(end + 0.3, a + 1.5))  # đoạn quá ngắn thì Whisper dễ bịa
+                clip = audio[int(a * SAMPLE_RATE):int(b * SAMPLE_RATE)]
+                rescued.extend(self._recognize(model, clip, language, a, True, lambda _: None, cancel))
+                on_progress(90 + 10 * (i + 1) / len(holes))
+        before = len(segments)
+        segments = insert_rescued(segments, rescued)
+        added = len(segments) - before
+        if holes:
+            on_status(f"Lượt quét bù tìm thêm được {added} dòng.")
+        on_progress(100.0)
+
+        if language == "zh":
+            segments = to_simplified_chinese(segments)
+        return Transcript(language=language or "und", segments=segments, speech=regions, rescued=added)
+
+    @staticmethod
+    def _recognize(model, audio, language: str, offset: float, strict: bool,
+                   progress, cancel: CancelToken) -> list[Segment]:
+        # Chọn theo thử nghiệm trên video hoạt hình thật (nhạc nền + câu cảm thán ngắn), mỗi
+        # cấu hình chạy 2 lần:
+        # - vad_filter gộp cả đoạn 40 giây, mất gần hết lời thoại → tắt (VAD chỉ dùng để
+        #   KIỂM TRA độ phủ, xem speech_coverage).
+        # - temperature dự phòng (lấy mẫu ngẫu nhiên) cho kết quả khác nhau mỗi lần → không dùng.
+        # - temperature=0: bắt đủ 16/16 câu, 2 lần y hệt nhau.
+        segments_iter, _ = model.transcribe(
+            audio,
             language=language,
-            initial_prompt=_ZH_PROMPT if language == "zh" else None,
             beam_size=5,
-            vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 500},
+            temperature=0.0,
+            vad_filter=False,
+            word_timestamps=True,
             condition_on_previous_text=False,  # tránh Whisper lặp câu vô hạn
         )
-        duration = float(info.duration or 0)
-        segments: list[Segment] = []
+        result: list[Segment] = []
         for seg in segments_iter:
             cancel.check()
-            segments.append(Segment(seg.start, seg.end, seg.text))
-            if duration:
-                on_progress(min(100.0, seg.end * 100 / duration))
-        on_progress(100.0)
-        return Transcript(language=info.language or language or "und", segments=segments)
+            progress(seg.end)
+            if is_hallucination(seg.text, strict) or is_unreliable(
+                    seg.avg_logprob, seg.no_speech_prob, seg.compression_ratio, strict):
+                continue
+            words = [Word(w.start + offset, w.end + offset, w.word) for w in (seg.words or [])]
+            result.extend(split_long_segment(Segment(seg.start + offset, seg.end + offset, seg.text), words))
+        return result
 
     def _load(self, choice: ModelChoice, on_progress: ProgressFn, on_status: StatusFn, cancel: CancelToken):
         if self._model is not None and self._loaded == choice:
             return self._model
+        self._model = None  # giải phóng VRAM của model cũ trước khi nạp model mới
         local_dir = self._ensure_model_files(choice, on_progress, on_status, cancel)
         on_status(f"Nạp {choice.label} vào bộ nhớ…")
         on_progress(None)
@@ -163,6 +237,55 @@ class WhisperTranscriber:
         marker.write_text("ok", encoding="utf-8")
         on_progress(100.0)
         return local_dir
+
+
+# ======================= CHÍNH XÁC: lọc câu bịa / câu không chắc =======================
+# Câu Whisper hay "bịa" ra ở đoạn nhạc/im lặng (học từ phụ đề YouTube)
+_HALLUCINATIONS = (
+    "请不吝点赞", "订阅 转发", "打赏支持", "明镜与点点", "字幕由", "字幕志愿者",
+    "带有标点", "标点符号", "以下是普通话", "简体中文",  # Whisper đọc lại câu gợi ý cũ
+    "amara.org", "thanks for watching", "thank you for watching", "please subscribe",
+)
+# Chỉ áp dụng ở lượt quét bù (đoạn ngắn, dễ bịa câu kết video); lượt chính vẫn giữ nếu thật sự nói
+_HALLUCINATIONS_STRICT = ("谢谢观看", "感谢观看", "谢谢收看", "订阅", "点赞", "关注", "thank you.")
+
+_REPEATED_CHAR = re.compile(r"(.)\1{9,}")          # "Aaaaaaaaaaaa…"
+_REPEATED_PHRASE = re.compile(r"(.{2,20}?)\1{5,}")  # cụm lặp quá 6 lần liền
+
+
+def is_hallucination(text: str, strict: bool = False) -> bool:
+    low = text.strip().lower()
+    if not low or any(h in low for h in _HALLUCINATIONS):
+        return True
+    if strict and any(h in low for h in _HALLUCINATIONS_STRICT):
+        return True
+    compact = low.replace(" ", "")
+    return bool(_REPEATED_CHAR.search(compact) or _REPEATED_PHRASE.search(compact))
+
+
+def is_unreliable(avg_logprob: float, no_speech_prob: float, compression_ratio: float,
+                  strict: bool = False) -> bool:
+    """Câu model tự đánh giá là không chắc.
+
+    Lượt chính: quy tắc gốc của Whisper (nhiều khả năng không có tiếng nói VÀ độ tin thấp).
+    Lượt quét bù: chặt hơn, vì đoạn bù ngắn và không có ngữ cảnh.
+    """
+    if no_speech_prob > 0.6 and avg_logprob < -1.0:
+        return True
+    if strict:
+        # Đo trên video thật: câu thật nói chồng lên nhạc có no_speech ~0,7 nhưng logprob ~-0,4
+        # → không loại chỉ vì no_speech cao.
+        return (avg_logprob < -0.8 or (no_speech_prob > 0.6 and avg_logprob < -0.5)
+                or compression_ratio > 2.4)
+    return False
+
+
+def to_simplified_chinese(segments: list[Segment]) -> list[Segment]:
+    """Whisper hay trộn chữ phồn thể (爺, 這…) → đổi hết sang giản thể cho thống nhất."""
+    from opencc import OpenCC
+
+    converter = OpenCC("t2s")
+    return [Segment(s.start, s.end, converter.convert(s.text)) for s in segments]
 
 
 def load_wav16k(path: Path):

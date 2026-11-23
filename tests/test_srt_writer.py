@@ -1,4 +1,11 @@
-from app.services.srt_writer import Segment, format_timestamp, to_srt, write_srt
+from app.services.srt_writer import Segment, format_timestamp, parse_srt, to_srt, write_srt
+
+
+def test_parse_roundtrip_and_messy_input():
+    segs = [Segment(0, 1.5, "你好"), Segment(3.25, 4, "dòng 2")]
+    assert parse_srt(to_srt(segs)) == segs
+    messy = "﻿7\r\n00:00:01.000 --> 00:00:02,500\r\nhai\r\ndòng\r\n\r\n\r\nrác\r\n\r\n9\n00:00:03,000 --> 00:00:04,000\n\n"
+    assert parse_srt(messy) == [Segment(1, 2.5, "hai dòng")]
 
 
 def test_format_timestamp():

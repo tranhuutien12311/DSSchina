@@ -21,7 +21,7 @@ class TaskSignals(QObject):
     progress = Signal(float)
     log = Signal(str)
     finished = Signal(object)
-    failed = Signal(str)
+    failed = Signal(str, str, str)  # lời giải thích, chi tiết kỹ thuật, mã lỗi
     cancelled = Signal()
 
 
@@ -71,9 +71,10 @@ class Task(QRunnable):
         except Cancelled:
             self.signals.cancelled.emit()
         except UserError as exc:
-            self.signals.failed.emit(str(exc))
+            log.warning("%s | chi tiết: %s", exc, exc.detail)
+            self.signals.failed.emit(str(exc), exc.detail, exc.code)
         except Exception as exc:
             log.error("Lỗi không mong muốn:\n%s", traceback.format_exc())
-            self.signals.failed.emit(f"Lỗi không mong muốn: {exc}")
+            self.signals.failed.emit("Lỗi không mong muốn.", traceback.format_exc()[-2000:], "")
         else:
             self.signals.finished.emit(result)

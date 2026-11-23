@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
@@ -33,6 +34,27 @@ def to_srt(segments: Sequence[Segment]) -> str:
         end = max(seg.end, seg.start + 0.001)
         blocks.append(f"{index}\n{format_timestamp(seg.start)} --> {format_timestamp(end)}\n{text}\n")
     return "\n".join(blocks)
+
+
+_TIME = re.compile(r"(\d+):(\d+):(\d+)[,.](\d+)\s*-->\s*(\d+):(\d+):(\d+)[,.](\d+)")
+
+
+def parse_srt(text: str) -> list[Segment]:
+    """Đọc nội dung .srt (chịu được số thứ tự sai, dòng trống thừa, dấu . thay ,)."""
+    segments: list[Segment] = []
+    for block in re.split(r"\n\s*\n", text.replace("\r\n", "\n").replace("﻿", "").strip()):
+        lines = block.strip().split("\n")
+        for i, line in enumerate(lines):
+            m = _TIME.search(line)
+            if m:
+                h1, m1, s1, f1, h2, m2, s2, f2 = m.groups()
+                start = int(h1) * 3600 + int(m1) * 60 + int(s1) + int(f1.ljust(3, "0")[:3]) / 1000
+                end = int(h2) * 3600 + int(m2) * 60 + int(s2) + int(f2.ljust(3, "0")[:3]) / 1000
+                body = " ".join(l.strip() for l in lines[i + 1:] if l.strip())
+                if body:
+                    segments.append(Segment(start, end, body))
+                break
+    return segments
 
 
 def write_srt(segments: Sequence[Segment], path: Path) -> Path:

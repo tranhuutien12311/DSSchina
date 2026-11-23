@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 from app import paths
+from app.services.translator.languages import DEFAULT_TARGETS, is_target
 
 log = logging.getLogger(__name__)
 
 THEMES = ("light", "dark")
 COOKIE_SOURCES = ("edge", "file", "none")
 QUALITIES = ("best", "1080", "720", "540")
+TRANSLATORS = ("gemini", "openai", "claude", "google")
+WHISPER_MODELS = ("large-v3", "large-v3-turbo")
 
 
 @dataclass
@@ -29,8 +32,27 @@ class Settings:
     want_mp3: bool = False
     want_srt: bool = False
     mp3_bitrate_kbps: int = 192
+    last_media_dir: str = ""  # thư mục lần trước chọn file video trên máy
+    # Phụ đề từ giọng nói
+    whisper_model: str = "large-v3"
+    zh_subtitle_style: bool = True
+    # Dịch phụ đề. API key chỉ nằm trong file này (ngoài mã nguồn), repr=False để không lọt vào log
+    translate_to: list[str] = field(default_factory=lambda: list(DEFAULT_TARGETS))
+    translator: str = "gemini"
+    gemini_key: str = field(default="", repr=False)
+    gemini_model: str = ""
+    openai_key: str = field(default="", repr=False)
+    openai_model: str = ""
+    claude_key: str = field(default="", repr=False)
+    claude_model: str = ""
+    glossary: str = ""
 
     def __post_init__(self) -> None:
+        if not isinstance(self.translate_to, list):
+            self.translate_to = list(DEFAULT_TARGETS)
+        self.translate_to = [c for c in self.translate_to if is_target(c)]
+        if self.translator not in TRANSLATORS:
+            self.translator = "gemini"
         if not self.output_dir:
             self.output_dir = str(paths.default_output_dir())
         if self.theme not in THEMES:
@@ -39,6 +61,14 @@ class Settings:
             self.cookie_source = "edge"
         if self.quality not in QUALITIES:
             self.quality = "best"
+        if self.whisper_model not in WHISPER_MODELS:
+            self.whisper_model = "large-v3"
+
+    def api_key(self, provider: str) -> str:
+        return getattr(self, f"{provider}_key", "") if provider in ("gemini", "openai", "claude") else ""
+
+    def model(self, provider: str) -> str:
+        return getattr(self, f"{provider}_model", "") if provider in ("gemini", "openai", "claude") else ""
 
 
 class SettingsStore:

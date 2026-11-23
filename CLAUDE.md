@@ -11,7 +11,14 @@
 6. **Không bao giờ ghi API key vào mã nguồn** hay file cấu hình đi kèm code. Key do người dùng nhập trong màn Cài đặt, lưu cục bộ (ví dụ `%APPDATA%/DSSchina/settings.json`), thêm vào `.gitignore`.
 
 ## Mục tiêu
-App desktop Windows: dán 1 link Douyin hoặc TikTok → chọn tải **MP4**, **MP3** và/hoặc **xuất SRT** (mỗi ngôn ngữ một file riêng).
+App desktop Windows, **trọng tâm là xuất SRT** (mỗi ngôn ngữ một file riêng). Người dùng thường tải video bằng Cốc Cốc rồi đưa file vào app.
+3 kiểu đầu vào: **dán link** (yt-dlp tải, giữ lại file MP4) · **cookies.txt** cho Douyin (chọn ngay trên màn chính) · **chọn / kéo thả một hoặc nhiều file** video (xử lý lần lượt).
+
+### SRT phải đạt 3 yêu cầu (người dùng nhấn mạnh)
+- **Chính xác**: large-v3 (mặc định, đổi được sang large-v3-turbo trong Cài đặt), beam 5, temperature 0, khoá ngôn ngữ cả video, lọc câu bịa + câu Whisper tự chấm "không có tiếng nói", phồn thể → giản thể (OpenCC).
+- **Đầy đủ**: sau lượt chính, Silero VAD dò đoạn có tiếng người chưa có phụ đề → nhận dạng lại riêng đoạn đó (lọc chặt hơn); báo **độ phủ** tính trên file SRT cuối, < 90% thì cảnh báo.
+- **Rõ ràng**: ≤ 18 chữ Trung / 42 chữ Latin mỗi dòng, ≤ 6 giây, ngắt ở dấu câu / chỗ ngừng nói, ≥ 1 giây và đủ tốc độ đọc (9 chữ Trung/giây), không chồng nhau, cách nhau 80 ms, dòng nháy (< 0,5 giây) gộp vào dòng sau; tiếng Trung bỏ ，。 giữ ？！ (tắt được). Tự kiểm tra sau khi xuất + bảng "Xem phụ đề".
+- Bài học thực nghiệm (đừng làm lại): `vad_filter=True` và `initial_prompt` làm mất câu / in lại câu gợi ý → KHÔNG dùng; VAD chỉ dùng để kiểm tra độ phủ.
 Yêu cầu: giao diện dễ dùng, clean code, xử lý nhanh, dễ cập nhật và bảo trì lâu dài.
 
 ## Môi trường máy người dùng (đã kiểm tra)
@@ -48,6 +55,7 @@ Yêu cầu: giao diện dễ dùng, clean code, xử lý nhanh, dễ cập nhậ
 - Gemini free: người dùng tự tạo key ở Google AI Studio (không cần thẻ). Có giới hạn lượt/phút và lượt/ngày → xử lý lỗi hết lượt bằng cách tự chuyển sang Google Dịch và báo trên UI.
 
 ## Đầu ra
+- Mọi kết quả (file trên máy lẫn link) lưu vào thư mục ô **"Lưu vào"** (mặc định `Downloads\DSSchina`), **mỗi video một thư mục con** đặt theo tên video (≤ 50 ký tự). Không lưu cạnh file gốc nữa (người dùng đổi ý 2026-11-23).
 - `tieu-de.mp4`, `tieu-de.mp3`
 - `tieu-de.zh.srt`, `tieu-de.vi.srt`, `tieu-de.en.srt`, … (mỗi ngôn ngữ một file)
 - Tên file được làm sạch ký tự không hợp lệ trên Windows.
@@ -57,7 +65,7 @@ Yêu cầu: giao diện dễ dùng, clean code, xử lý nhanh, dễ cập nhậ
 app/
   ui/          giao diện, không chứa logic
   core/        hàng đợi tác vụ, điều phối luồng
-  services/    downloader, audio, transcriber, ocr, translator, srt_writer
+  services/    downloader, audio, transcriber, speech_coverage, subtitle_format, ocr, translator, srt_writer
   config/      cài đặt người dùng (JSON, lưu ngoài mã nguồn)
 tests/
 ```
@@ -72,11 +80,10 @@ Nguyên tắc: UI chỉ gọi `core`; `core` gọi `services`; mỗi service có
 6. Hiện tiến độ từng bước, nút mở thư mục kết quả
 
 ## Thứ tự làm (giao từng phần cho người dùng thử)
-1. Khung app + tải **MP4/MP3** + phụ đề gốc từ **giọng nói** (Whisper) — người dùng yêu cầu làm SRT ngay ở phần 1
-2. (đã gộp vào phần 1)
-3. **Dịch** AI (Gemini → Google Dịch)
-4. Phụ đề từ **chữ trên hình** (OCR)
-5. Đóng gói **.exe**
+1. Khung app + nhập link / cookies.txt / file + SRT từ **giọng nói** đạt 3 yêu cầu chất lượng — ĐÃ LÀM (nhánh `feat/srt-chat-luong`)
+2. **Dịch** AI (Gemini → Google Dịch) — code đã có, cần người dùng chạy thử
+3. Phụ đề từ **chữ trên hình** (OCR) + chế độ Tự động
+4. Đóng gói **.exe**
 
 ## Để sau
-- Dán nhiều link một lần (hàng đợi đã thiết kế sẵn)
+- Dán nhiều **link** một lần (nhiều **file** đã làm được)

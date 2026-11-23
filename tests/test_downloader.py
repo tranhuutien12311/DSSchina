@@ -1,5 +1,6 @@
 from pathlib import Path
 
+from app.services.common import ERR_EDGE_DECRYPT, ERR_EDGE_LOCKED
 from app.services.downloader import (
     CookieConfig, DownloadRequest, build_options, explain_error, format_sort_for,
 )
@@ -35,15 +36,28 @@ def test_tiktok_never_uses_cookies():
 
 
 def test_explain_edge_locked():
-    msg = explain_error("ERROR: Could not copy Chrome cookie database", _req())
-    assert "đóng hết cửa sổ Edge" in msg
+    err = explain_error("ERROR: Could not copy Chrome cookie database", _req())
+    assert err.code == ERR_EDGE_LOCKED
+    assert "Edge đang chạy" in str(err)
+    assert "Could not copy" in err.detail
+
+
+def test_edge_lock_code_only_when_using_edge():
+    err = explain_error("ERROR: Could not copy Chrome cookie database",
+                        _req(cookies=CookieConfig("file", "C:/c.txt")))
+    assert err.code != ERR_EDGE_LOCKED
+
+
+def test_explain_edge_decrypt():
+    assert explain_error("Failed to decrypt with DPAPI", _req()).code == ERR_EDGE_DECRYPT
 
 
 def test_explain_fresh_cookies():
-    msg = explain_error("[Douyin] 123: Fresh cookies (not necessarily logged in) are needed", _req())
-    assert "cookie mới" in msg
+    err = explain_error("[Douyin] 123: Fresh cookies (not necessarily logged in) are needed", _req())
+    assert "cookie chưa đủ mới" in str(err)
 
 
-def test_explain_unknown_suggests_update():
-    msg = explain_error("something odd", _req(platform=Platform.TIKTOK))
-    assert "Cập nhật bộ tải" in msg
+def test_explain_unknown_suggests_update_and_keeps_detail():
+    err = explain_error("something odd", _req(platform=Platform.TIKTOK))
+    assert "Cập nhật bộ tải" in str(err)
+    assert err.detail == "something odd" and err.code == ""
