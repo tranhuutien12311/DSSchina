@@ -8,12 +8,24 @@ from typing import Sequence
 from app.services.common import CancelToken, ProgressFn, StatusFn, no_progress, no_status
 from app.services.srt_writer import Segment
 from app.services.translator import languages
+from app.services.translator.cast import Cast
 from app.services.translator.base import (
     BadResponse, BatchRequest, InvalidKey, QuotaExceeded, Translator, TranslatorError,
 )
 
 BATCH_SIZE = 40
 CONTEXT_LINES = 5  # số dòng cuối lô trước gửi kèm để giữ mạch
+# Tốc độ đọc thoải mái (ký tự/giây) để tính độ dài tối đa của câu dịch
+CPS_LATIN = 17
+CPS_CJK = 9
+MIN_BUDGET = 8
+
+
+def char_budget(seconds: float, target_lang: str) -> int:
+    """Câu dịch nên dài tối đa bao nhiêu ký tự để kịp đọc trong `seconds` giây."""
+    lang = languages.get(target_lang)
+    cps = CPS_CJK if lang and lang.cjk else CPS_LATIN
+    return max(MIN_BUDGET, int(seconds * cps))
 
 
 @dataclass
@@ -51,12 +63,38 @@ class TranslationEngine:
     def primary_name(self) -> str:
         return self._primary.name if self._primary else self._fallback.name
 
+    @property
+    def can_analyze_cast(self) -> bool:
+        return callable(getattr(self._primary, "analyze_cast", None))
+
+    def analyze_cast(self, title: str, segments: Sequence[Segment], audio: bytes | None = None,
+                     on_status: StatusFn = no_status) -> Cast | None:
+        """Phân tích nhân vật bằng bộ dịch AI. Lỗi thì trả None — vẫn dịch được, chỉ kém chuẩn xưng hô."""
+        if not self.can_analyze_cast:
+            return None
+        try:
+            return self._primary.analyze_cast(title, segments, audio)  # type: ignore[union-attr]
+        except (QuotaExceeded, InvalidKey) as exc:
+            on_status(f"Không phân tích được nhân vật: {exc}")
+            if isinstance(exc, InvalidKey):
+                self._primary = None
+            return None
+        except TranslatorError as exc:
+            on_status(f"Không phân tích được nhân vật: {exc} Vẫn dịch theo ngữ cảnh, không có thông tin ai nói.")
+            return None
+
     def translate(self, segments: Sequence[Segment], title: str, source_lang: str, target_lang: str,
                   on_progress: ProgressFn = no_progress, on_status: StatusFn = no_status,
-                  cancel: CancelToken | None = None) -> TranslationOutcome:
+                  cancel: CancelToken | None = None, cast: Cast | None = None) -> TranslationOutcome:
+        """`cast`: kết quả phân tích nhân vật — mỗi dòng gửi kèm [người nói→người nghe]."""
         cancel = cancel or CancelToken()
         outcome = TranslationOutcome(segments=[])
         texts = [s.text for s in segments]
+        budgets = [char_budget(s.end - s.start, target_lang) for s in segments]
+        use_cast = cast is not None and len(cast.lines) == len(segments)
+        tags = cast.line_tags() if use_cast else []
+        cast_notes = cast.prompt_notes() if use_cast else ""
+        address: dict[tuple[str, str], tuple[str, str]] = {}  # chốt riêng cho từng ngôn ngữ đích
         translated: list[str] = []
         learned: dict[str, str] = {}  # tên riêng AI đã dịch ở các lô trước
         total = max(1, -(-len(texts) // self._batch_size))
@@ -71,39 +109,49 @@ class TranslationEngine:
                 title=title, source_lang=source_lang, target_lang=target_lang, lines=tuple(batch),
                 context=tuple(zip(texts[ctx_from:start], translated[ctx_from:start])),
                 glossary=tuple(glossary),
+                max_chars=tuple(budgets[start:start + self._batch_size]),
+                speakers=tuple(tags[start:start + self._batch_size]),
+                cast_notes=cast_notes,
+                address=tuple((s, l, c, m) for (s, l), (c, m) in address.items()),
             )
-            result_lines, names = self._translate_one(request, outcome, on_status)
+            where = f"dòng {start + 1}–{start + len(batch)}"
+            result_lines, names, used_address = self._translate_one(request, outcome, on_status, where)
             translated.extend(result_lines)
             learned.update(names)
+            for pair, words in used_address.items():
+                address.setdefault(pair, words)  # cách gọi dùng lần đầu được giữ cho cả phim
             on_progress((index + 1) * 100 / total)
 
         outcome.segments = [Segment(s.start, s.end, t or s.text) for s, t in zip(segments, translated)]
         return outcome
 
     def _translate_one(self, request: BatchRequest, outcome: TranslationOutcome,
-                       on_status: StatusFn) -> tuple[list[str], dict[str, str]]:
+                       on_status: StatusFn, where: str
+                       ) -> tuple[list[str], dict[str, str], dict[tuple[str, str], tuple[str, str]]]:
+        """`where`: "dòng 41–80" — để báo rõ đoạn nào phải dịch bằng bộ dự phòng."""
         if self._primary is not None:
             for attempt in range(2):
                 try:
                     result = self._primary.translate_batch(request)
                     outcome.used.add(self._primary.name)
-                    return result.lines, result.names
+                    return result.lines, result.names, result.address
                 except BadResponse as exc:
                     if attempt == 0:
                         on_status(f"{self._primary.name} trả sai số dòng — thử lại…")
                         continue
                     self._note(outcome, on_status, f"{self._primary.name} trả sai định dạng 2 lần; "
-                                                   f"lô này dịch bằng {self._fallback.name}. ({exc})")
+                                                   f"{where} dịch bằng {self._fallback.name}. ({exc})")
                 except (QuotaExceeded, InvalidKey) as exc:
-                    self._note(outcome, on_status, f"{exc} Phần còn lại dịch bằng {self._fallback.name} "
-                                                   "(không hiểu ngữ cảnh bằng AI).")
+                    first = where.split("–")[0]
+                    self._note(outcome, on_status, f"{exc} Từ {first} trở đi (và các ngôn ngữ sau) dịch bằng "
+                                                   f"{self._fallback.name} — không hiểu ngữ cảnh bằng AI.")
                     self._primary = None  # tắt luôn cho các lô/ngôn ngữ sau
                 except TranslatorError as exc:
-                    self._note(outcome, on_status, f"{exc} Lô này dịch bằng {self._fallback.name}.")
+                    self._note(outcome, on_status, f"{exc} {where.capitalize()} dịch bằng {self._fallback.name}.")
                 break
         result = self._fallback.translate_batch(request)
         outcome.used.add(self._fallback.name)
-        return result.lines, {}
+        return result.lines, {}, {}
 
     @staticmethod
     def _note(outcome: TranslationOutcome, on_status: StatusFn, text: str) -> None:

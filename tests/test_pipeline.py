@@ -45,6 +45,10 @@ class FakeAudio:
         dst.write_bytes(b"mp3")
         return dst
 
+    def to_speech_mp3(self, src, dst, on_progress=None, cancel=None):
+        dst.write_bytes(b"speech")
+        return dst
+
     def extract_wav16k(self, src, dst, on_progress, cancel):
         dst.write_bytes(b"wav")
         return dst
@@ -168,11 +172,23 @@ def test_local_file_requires_mp3_or_srt(tmp_path):
 class FakeEngine:
     primary_name = "Gemini"
 
-    def __init__(self, fail_lang=None):
+    def __init__(self, fail_lang=None, cast=None):
         self.calls = []
         self.fail_lang = fail_lang
+        self.cast = cast                 # kết quả phân tích nhân vật giả (None = không hỗ trợ)
+        self.cast_audio = "chưa gọi"
+        self.casts_used = []
 
-    def translate(self, segments, title, source_lang, target_lang, on_progress, on_status, cancel):
+    @property
+    def can_analyze_cast(self):
+        return self.cast is not None
+
+    def analyze_cast(self, title, segments, audio=None, on_status=None):
+        self.cast_audio = audio
+        return self.cast
+
+    def translate(self, segments, title, source_lang, target_lang, on_progress, on_status, cancel, cast=None):
+        self.casts_used.append(cast)
         from app.services.translator.base import TranslatorError
         from app.services.translator.engine import TranslationOutcome
         self.calls.append((title, source_lang, target_lang))
@@ -289,3 +305,44 @@ def test_folder_per_video_for_link_uses_downloaded_title(tmp_path):
     run_job(_opts(tmp_path, want_mp4=True, folder_per_video=True), _services(), Rep(), CancelToken())
     assert "Video thử (2).mp4" in _visible(tmp_path / "Video thử")
     assert res.subtitles == [tmp_path / "Video thử" / "Video thử.zh.srt"]
+
+
+
+# ---------- nhân vật ----------
+def _cast_for(segments):
+    from app.services.translator.cast import Cast, CastLine, Character
+    return Cast([Character("C1", "彪姐", "Chị Bưu", "female", "cat boss")], [],
+                [CastLine(s.start, s.end, s.text, "C1", "ALL") for s in segments], used_audio=True)
+
+
+def test_cast_analyzed_with_audio_saved_and_used_for_every_language(tmp_path):
+    from app.services.translator.cast import load_cast
+    segs = [Segment(0, 2, "你好")]
+    eng = FakeEngine(cast=_cast_for(segs))
+    res = run_job(_opts(tmp_path, want_mp4=False, want_srt=True, translate_to=("vi", "en"), folder_per_video=True),
+                  _with_engine(eng, transcriber=FakeTranscriber(segments=segs)), Rep(), CancelToken())
+    assert eng.cast_audio == b"speech"                       # có gửi âm thanh
+    assert all(c is eng.cast for c in eng.casts_used) and len(eng.casts_used) == 2
+    saved = tmp_path / "Video thử" / "Video thử.nhan-vat.json"
+    assert saved in res.files and load_cast(saved).characters[0].name_vi == "Chị Bưu"
+
+
+def test_cast_audio_can_be_turned_off(tmp_path):
+    segs = [Segment(0, 2, "你好")]
+    eng = FakeEngine(cast=_cast_for(segs))
+    run_job(_opts(tmp_path, want_mp4=False, want_srt=True, translate_to=("vi",), cast_audio=False),
+            _with_engine(eng, transcriber=FakeTranscriber(segments=segs)), Rep(), CancelToken())
+    assert eng.cast_audio is None
+
+
+def test_srt_input_reuses_saved_cast(tmp_path):
+    src = tmp_path / "in" / "Mèo lạc.zh.srt"
+    src.parent.mkdir()
+    src.write_text("1\n00:00:01,000 --> 00:00:02,000\n悬赏我\n", encoding="utf-8")
+    from app.services.srt_writer import parse_srt
+    cast = _cast_for(parse_srt(src.read_text(encoding="utf-8")))
+    (src.parent / "Mèo lạc.nhan-vat.json").write_text(cast.to_json(), encoding="utf-8")
+    eng = FakeEngine(cast=None)  # bộ dịch không tự phân tích được → phải dùng file đã lưu
+    run_job(JobOptions(output_dir=tmp_path / "out", local_file=src, want_mp4=False, translate_to=("vi",)),
+            _with_engine(eng, transcriber=FakeTranscriber(segments=[])), Rep(), CancelToken())
+    assert eng.casts_used[0] is not None and eng.casts_used[0].characters[0].id == "C1"

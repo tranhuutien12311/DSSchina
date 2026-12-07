@@ -36,6 +36,7 @@ class Settings:
     # Phụ đề từ giọng nói
     whisper_model: str = "large-v3"
     zh_subtitle_style: bool = True
+    cast_audio: bool = True  # gửi âm thanh cho Gemini để nhận ra nhân vật
     # Dịch phụ đề. API key chỉ nằm trong file này (ngoài mã nguồn), repr=False để không lọt vào log
     translate_to: list[str] = field(default_factory=lambda: list(DEFAULT_TARGETS))
     translator: str = "gemini"

@@ -16,8 +16,9 @@ from PySide6.QtWidgets import (
 
 from app import APP_NAME, APP_VERSION
 from app.core.controller import ERR_EDGE_DECRYPT, ERR_EDGE_LOCKED, AppController
-from app.core.job import QUALITY_LABELS, TARGET_LANGUAGES, JobResult
+from app.core.job import QUALITY_LABELS, JobResult
 from app.core.tasks import INDETERMINATE
+from app.ui.language_dialog import LanguageDialog
 from app.ui.settings_dialog import SettingsDialog
 from app.ui.subtitle_preview import SubtitlePreviewDialog
 from app.ui.theme import apply_theme
@@ -125,12 +126,13 @@ class MainWindow(QMainWindow):
         lang_row.setContentsMargins(22, 0, 0, 0)
         self.lang_title = QLabel("Dịch sang:")
         lang_row.addWidget(self.lang_title)
-        self.lang_boxes: dict[str, QCheckBox] = {}
-        for lang in TARGET_LANGUAGES:
-            box = QCheckBox(lang.label)
-            self.lang_boxes[lang.code] = box
-            lang_row.addWidget(box)
-        lang_row.addStretch(1)
+        self.btn_langs = QPushButton()
+        self.btn_langs.setToolTip("Chọn các ngôn ngữ cần dịch — mỗi ngôn ngữ một file .srt")
+        self.lang_summary = QLabel()
+        self.lang_summary.setWordWrap(True)
+        self.lang_summary.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        lang_row.addWidget(self.btn_langs)
+        lang_row.addWidget(self.lang_summary, 1)
         grid.addLayout(lang_row, 3, 0, 1, 2)
         self.translator_label = QLabel()
         self.translator_label.setObjectName("muted")
@@ -192,8 +194,7 @@ class MainWindow(QMainWindow):
         self.cb_mp4.setChecked(s.want_mp4)
         self.cb_mp3.setChecked(s.want_mp3)
         self.cb_srt.setChecked(s.want_srt)
-        for code, box in self.lang_boxes.items():
-            box.setChecked(code in s.translate_to)
+        self._show_languages()
         self._show_translator()
         self.quality.setCurrentIndex(max(0, self.quality.findData(s.quality)))
         self.setAcceptDrops(True)
@@ -211,8 +212,7 @@ class MainWindow(QMainWindow):
         self.cb_mp4.toggled.connect(self._on_options_changed)
         self.cb_mp3.toggled.connect(self._on_options_changed)
         self.cb_srt.toggled.connect(self._on_options_changed)
-        for box in self.lang_boxes.values():
-            box.toggled.connect(self._on_options_changed)
+        self.btn_langs.clicked.connect(self._on_pick_languages)
         self.quality.currentIndexChanged.connect(self._on_options_changed)
         self.btn_dir.clicked.connect(self._on_pick_dir)
         self.btn_start.clicked.connect(self._on_start)
@@ -270,9 +270,22 @@ class MainWindow(QMainWindow):
         self.cb_mp3.setEnabled(not busy and not subtitle)
         self.cb_srt.setEnabled(not busy and not subtitle)
         translating = not busy and (subtitle or self.cb_srt.isChecked())
-        self.lang_title.setEnabled(translating)
-        for box in self.lang_boxes.values():
-            box.setEnabled(translating)
+        for w in (self.lang_title, self.btn_langs, self.lang_summary):
+            w.setEnabled(translating)
+
+    def _show_languages(self) -> None:
+        codes = self.ctrl.ordered_languages(self.ctrl.settings.translate_to)
+        self.btn_langs.setText(f"Chọn ngôn ngữ ({len(codes)})…")
+        names = [self.ctrl.language_label(c) for c in codes]
+        self.lang_summary.setText(", ".join(names) if names else "Không dịch — chỉ xuất phụ đề gốc")
+        self.lang_summary.setToolTip("\n".join(names))
+
+    def _on_pick_languages(self) -> None:
+        dialog = LanguageDialog(self.ctrl.settings.translate_to, self)
+        if dialog.exec():
+            self.ctrl.settings.translate_to = dialog.selected()
+            self.ctrl.save_settings()
+            self._show_languages()
 
     def _show_translator(self) -> None:
         s = self.ctrl.settings
@@ -327,7 +340,6 @@ class MainWindow(QMainWindow):
         s.want_mp3 = self.cb_mp3.isChecked()
         s.want_srt = self.cb_srt.isChecked()
         s.quality = self.quality.currentData()
-        s.translate_to = [code for code, box in self.lang_boxes.items() if box.isChecked()]
         self._sync_option_states()
 
     def _show_cookie(self) -> None:

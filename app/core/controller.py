@@ -23,6 +23,7 @@ from app.services.platform import Platform, detect_platform, extract_url
 from app.services.srt_writer import Segment, parse_srt
 from app.services.subtitle_format import check_quality
 from app.services.transcriber import WhisperTranscriber
+from app.services.translator.cast import cast_path_for, load_cast
 
 __all__ = ["AppController", "Source", "Segment", "ERR_EDGE_LOCKED", "ERR_EDGE_DECRYPT"]  # UI chỉ dùng các tên này
 
@@ -137,6 +138,30 @@ class AppController(QObject):
         return segments, check_quality(segments)
 
     @staticmethod
+    def speaker_labels(subtitle: Path, segments: list[Segment]) -> list[str] | None:
+        """Nhãn "Ngưu Đa → Chị Bưu" cho từng dòng, lấy từ file .nhan-vat.json cạnh phụ đề (nếu có)."""
+        cast = load_cast(cast_path_for(subtitle))
+        if cast is None or not cast.lines:
+            return None
+        labels = []
+        for seg in segments:
+            line = min(cast.lines, key=lambda l: abs(l.start - seg.start))
+            if abs(line.start - seg.start) > 0.3:
+                labels.append("")
+                continue
+            who, to = cast.label(line.speaker), cast.label(line.listener)
+            labels.append(f"{who} → {to}" if who and to else who or "?")
+        return labels
+
+    @staticmethod
+    def ordered_languages(codes: list[str]) -> list[str]:
+        return translator.languages.ordered(codes)
+
+    @staticmethod
+    def language_label(code: str) -> str:
+        return translator.languages.label(code)
+
+    @staticmethod
     def media_file_filter() -> str:
         return file_dialog_filter()
 
@@ -172,7 +197,7 @@ class AppController(QObject):
             cookies=CookieConfig(s.cookie_source, s.cookies_file),
             translate_to=tuple(s.translate_to) if translating else (),
             translation=self.translation_config(),
-            whisper_model=s.whisper_model, zh_style=s.zh_subtitle_style,
+            whisper_model=s.whisper_model, zh_style=s.zh_subtitle_style, cast_audio=s.cast_audio,
         )
         problem = options.validate()
         if problem:

@@ -44,6 +44,13 @@ class AudioService:
                   src, on_progress, cancel)
         return dst
 
+    def to_speech_mp3(self, src: Path, dst: Path,
+                      on_progress: ProgressFn = no_progress, cancel: CancelToken | None = None) -> Path:
+        """Âm thanh nhỏ gọn (mono 16 kHz, 32 kbps — ~1 MB / 4 phút) để gửi AI nghe giọng nhân vật."""
+        self._run(["-i", str(src), "-vn", "-ac", "1", "-ar", "16000", "-c:a", "libmp3lame", "-b:a", "32k",
+                   str(dst)], src, on_progress, cancel)
+        return dst
+
     def extract_wav16k(self, src: Path, dst: Path,
                        on_progress: ProgressFn = no_progress, cancel: CancelToken | None = None) -> Path:
         self._run(["-i", str(src), "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(dst)],

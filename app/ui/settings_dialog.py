@@ -142,6 +142,11 @@ class SettingsDialog(QDialog):
         self._glossary.setPlaceholderText("Mỗi dòng: gốc = bản dịch\nVí dụ:\n彪姐 = chị Bưu\n小明 = Tiểu Minh")
         self._glossary.setFixedHeight(110)
         form.addRow("Thuật ngữ /\ntên riêng:", self._glossary)
+        self._cast_audio = QCheckBox("Gửi âm thanh cho AI để nhận ra giọng từng nhân vật (xưng hô đúng hơn)")
+        self._cast_audio.setToolTip("Trước khi dịch, AI phân tích ai nói câu nào, nói với ai. Có nghe âm thanh thì "
+                                    "phân biệt nhân vật chính xác hơn. Âm thanh được gửi lên máy chủ của bộ dịch.")
+        self._cast_audio.setChecked(settings.cast_audio)
+        form.addRow("Nhân vật:", self._cast_audio)
         return box
 
     def _build_cookies(self, settings: Settings) -> QGroupBox:
@@ -241,6 +246,7 @@ class SettingsDialog(QDialog):
             setattr(settings, f"{p}_key", self._keys[p])
             setattr(settings, f"{p}_model", self._models[p])
         settings.glossary = self._glossary.toPlainText().strip()
+        settings.cast_audio = self._cast_audio.isChecked()
         settings.cookie_source = ("edge" if self._rb_edge.isChecked()
                                   else "file" if self._rb_file.isChecked() else "none")
         settings.cookies_file = self._cookie_path.text().strip()

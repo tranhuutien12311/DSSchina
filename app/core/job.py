@@ -34,6 +34,7 @@ class JobOptions:
     whisper_model: str = "large-v3"
     zh_style: bool = True   # phụ đề tiếng Trung: bỏ dấu phẩy/chấm cuối dòng
     folder_per_video: bool = False  # True: kết quả nằm trong output_dir/<tên video>/
+    cast_audio: bool = True  # gửi âm thanh cho AI để nhận ra giọng nhân vật khi dịch
 
     @property
     def is_local(self) -> bool:

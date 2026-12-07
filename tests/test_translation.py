@@ -168,3 +168,135 @@ def test_openai_picks_newest_mini():
     assert openai_api.pick_best_model(["gpt-4o", "gpt-4o-mini", "gpt-5-mini", "gpt-4.1-mini"]) == "gpt-5-mini"
     assert openai_api.pick_best_model(["gpt-4o"]) == "gpt-4o"
     assert openai_api.pick_best_model(["whisper-1"]) is None
+
+
+# ---------- nhiều ngôn ngữ + độ dài câu dịch ----------
+def test_language_list_is_large_unique_and_has_dubbing_codes():
+    from app.services.translator import languages
+    codes = [l.code for l in languages.TARGET_LANGUAGES]
+    assert len(codes) >= 30 and len(set(codes)) == len(codes)
+    for code in ("vi", "en", "zh", "zh-TW", "ja", "ko", "th", "id", "fil", "es"):
+        assert languages.is_target(code)
+    assert languages.get("fil").google_code == "tl"
+    assert languages.ordered(["en", "zz", "vi"]) == ["vi", "en"]
+    assert languages.get("ja").display == "Tiếng Nhật — 日本語"
+
+
+def test_traditional_chinese_still_translated_from_simplified_source():
+    assert same_language("zh", "zh")
+    assert not same_language("zh", "zh-TW")
+
+
+def test_char_budget_by_duration_and_script():
+    from app.services.translator.engine import char_budget
+    assert char_budget(2.0, "vi") == 34
+    assert char_budget(2.0, "ja") == 18      # chữ Nhật đọc chậm hơn
+    assert char_budget(0.2, "vi") == 8       # tối thiểu
+
+
+def test_prompt_shows_budget_per_line_and_language_hint():
+    ai = FakeAI()
+    TranslationEngine(ai, FakeGoogle()).translate([Segment(0, 2, "救命"), Segment(2, 3, "好")], "t", "zh", "ko")
+    req = ai.requests[0]
+    assert req.max_chars == (18, 9)
+    p = build_user_prompt(req)
+    assert "1. [max 18 chars] 救命" in p and "반말" in p
+
+
+def test_fallback_note_names_the_lines():
+    ai, gg = FakeAI(fail=[None, QuotaExceeded("Gemini đã hết lượt miễn phí.")]), FakeGoogle()
+    out = TranslationEngine(ai, gg, batch_size=4).translate(_segs(12), "t", "zh", "vi")
+    assert "Từ dòng 5 trở đi" in out.notes[0]
+    ai, gg = FakeAI(fail=[TranslatorError("Lỗi mạng")]), FakeGoogle()
+    out = TranslationEngine(ai, gg, batch_size=4).translate(_segs(8), "t", "zh", "vi")
+    assert "Dòng 1–4 dịch bằng Google Dịch" in out.notes[0]
+
+
+# ---------- Gemini quá tải (503) ----------
+def _ok_body(n):
+    text = json.dumps({"translations": [{"id": i, "text": f"t{i}"} for i in range(1, n + 1)], "names": []})
+    return {"candidates": [{"content": {"parts": [{"text": text}]}}]}
+
+
+def _gemini(monkeypatch, overloaded: set[str] = frozenset(), quota: set[str] = frozenset(),
+            hanging: set[str] = frozenset()):
+    from app.services.translator.http import HttpError
+    monkeypatch.setattr(gemini, "_COOLDOWN", {})   # mỗi test bắt đầu không có model nào bị bỏ qua
+    calls = []
+
+    def fake_request_json(url, headers, body=None, timeout=120):
+        if url.endswith("/models?pageSize=1000"):
+            return {"models": [{"name": f"models/{m}", "supportedGenerationMethods": ["generateContent"]}
+                               for m in ("gemini-3.8-flash", "gemini-3.5-flash", "gemini-2.5-flash",
+                                         "gemini-3.5-flash-lite", "gemini-2.5-flash-image")]}
+        model = url.split("/models/")[1].split(":")[0]
+        calls.append(model)
+        if model in overloaded:
+            raise HttpError(503, '{"error": {"message": "high demand"}}')
+        if model in quota:
+            raise HttpError(429, '{"error": {"details": [{"quotaId": '
+                                 '"GenerateRequestsPerDayPerProjectPerModel-FreeTier"}, {"retryDelay": "20s"}]}}')
+        if model in hanging:
+            raise TranslatorError("Lỗi mạng khi gọi bộ dịch — kiểm tra kết nối.", "timed out")
+        return _ok_body(2)
+    monkeypatch.setattr(gemini, "request_json", fake_request_json)
+    msgs = []
+    tr = gemini.GeminiTranslator("k", "gemini-3.8-flash", msgs.append)
+    tr._sleep = lambda s: None
+    return tr, calls, msgs
+
+
+def test_rank_models_best_first_aliases_last():
+    names = ["models/gemini-2.5-flash", "models/gemini-3.5-flash-lite", "models/gemini-3.8-flash",
+             "models/gemini-flash-latest", "models/gemini-3-flash-preview", "models/gemini-2.5-flash-tts"]
+    assert gemini.rank_models(names) == ["gemini-3.8-flash", "gemini-2.5-flash", "gemini-3-flash-preview",
+                                         "gemini-3.5-flash-lite", "gemini-flash-latest"]
+
+
+_REQ = BatchRequest(title="t", source_lang="zh", target_lang="vi", lines=("一", "二"))
+
+
+def test_overloaded_model_retried_then_switches_and_remembers(monkeypatch):
+    tr, calls, msgs = _gemini(monkeypatch, overloaded={"gemini-3.8-flash"})
+    assert tr.translate_batch(_REQ).lines == ["t1", "t2"]
+    assert calls == ["gemini-3.8-flash"] * 2 + ["gemini-3.5-flash"]   # 1 lần + 1 lần thử lại, rồi đổi
+    assert tr.model == "gemini-3.5-flash" and any("chuyển sang gemini-3.5-flash" in m for m in msgs)
+    tr.translate_batch(_REQ)
+    assert calls[-1] == "gemini-3.5-flash" and len(calls) == 4            # lô sau dùng luôn model mới
+
+
+def test_overloaded_model_skipped_by_next_job(monkeypatch):
+    tr, calls, _ = _gemini(monkeypatch, overloaded={"gemini-3.8-flash"})
+    tr.translate_batch(_REQ)
+    new_job = gemini.GeminiTranslator("k", "gemini-3.8-flash")       # lần chạy sau, model đã lưu là 3.8
+    new_job.translate_batch(_REQ)
+    assert calls[-1] == "gemini-3.5-flash" and calls.count("gemini-3.8-flash") == 2   # không thử lại 3.8
+
+
+def test_daily_quota_is_per_model_so_switch_model(monkeypatch):
+    tr, calls, msgs = _gemini(monkeypatch, quota={"gemini-3.8-flash"})
+    assert tr.translate_batch(_REQ).lines == ["t1", "t2"]
+    assert calls == ["gemini-3.8-flash", "gemini-3.5-flash"]          # không chờ, đổi ngay
+    assert any("hết lượt miễn phí hôm nay — chuyển sang" in m for m in msgs)
+
+
+def test_hanging_model_switches_without_retry(monkeypatch):
+    tr, calls, _ = _gemini(monkeypatch, hanging={"gemini-3.8-flash"})
+    assert tr.translate_batch(_REQ).lines == ["t1", "t2"]
+    assert calls == ["gemini-3.8-flash", "gemini-3.5-flash"]
+
+
+def test_all_models_quota_raises_quota_exceeded(monkeypatch):
+    tr, calls, _ = _gemini(monkeypatch, quota={"gemini-3.8-flash", "gemini-3.5-flash", "gemini-2.5-flash",
+                                               "gemini-3.5-flash-lite"})
+    with pytest.raises(QuotaExceeded, match="mọi model"):
+        tr.translate_batch(_REQ)
+
+
+def test_all_models_broken_raises_for_google_fallback(monkeypatch):
+    tr, calls, _ = _gemini(monkeypatch, overloaded={"gemini-3.8-flash", "gemini-3.5-flash"},
+                           quota={"gemini-2.5-flash"}, hanging={"gemini-3.5-flash-lite"})
+    with pytest.raises(TranslatorError, match="tạm thời không dùng được") as info:
+        tr.translate_batch(_REQ)
+    assert not isinstance(info.value, QuotaExceeded)                  # còn model chỉ quá tải → lô sau thử lại AI
+    assert len(set(calls)) == 4

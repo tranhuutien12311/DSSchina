@@ -52,6 +52,12 @@ Yêu cầu: giao diện dễ dùng, clean code, xử lý nhanh, dễ cập nhậ
 - Gửi cho AI: tiêu đề video + các dòng phụ đề **đánh số** → AI trả đúng số dòng, giữ nguyên mốc thời gian.
 - Video dài: chia lô, các lô gối nhau vài dòng để giữ ngữ cảnh.
 - Có bảng thuật ngữ (glossary) cho tên riêng để dịch nhất quán.
+- ~34 ngôn ngữ đích, lấy theo danh sách ngôn ngữ phổ biến (trùng danh sách ElevenLabs hỗ trợ) (mã BCP-47: `vi`, `zh-TW`, `fil`…); chọn bằng hộp thoại có tìm kiếm, ngôn ngữ hay dùng ghim đầu.
+- Mỗi dòng gửi AI kèm `[max N chars]` tính theo thời gian hiện (17 ký tự/giây, chữ CJK 9/giây); câu lệnh dặn dịch câu cảm thán tự nhiên, 块/元 = tệ/yuan, xưng hô theo quan hệ nhân vật và nhất quán.
+- Bộ dịch dự phòng hỏng giữa chừng → ghi rõ "dòng X–Y dịch bằng Google Dịch". Câu dịch quá dài so với thời gian hiện → báo trong nhật ký.
+- **Dịch đúng nhân vật** (đã duyệt 2026-11-23): trước khi dịch, 1 lượt AI `analyze_cast` (Gemini nghe kèm âm thanh mono 16 kHz 32 kbps, ≤ 15 MB; tắt được trong Cài đặt) → nhân vật (tên Hán Việt, giới tính, vai vế), quan hệ từng cặp, mỗi dòng ai nói → nói với ai. Lưu `ten.nhan-vat.json` cạnh SRT, dịch lại từ .srt thì dùng lại. Khi dịch mỗi dòng gửi kèm `[C2→C1]` + mô tả nhân vật; AI trả bảng xưng hô (gọi/tự xưng) từng cặp, cặp nào chốt ở lô đầu thì giữ cho cả phim (riêng từng ngôn ngữ). SRT xuất ra KHÔNG ghi tên nhân vật; bảng "Xem phụ đề" có cột Nhân vật. Chạy thật: 6 nhân vật, 61/61 dòng, xưng hô chị/em – ta/tụi mày nhất quán.
+- Gemini: hạn mức miễn phí tính **theo ngày, riêng từng model**; model mới nhất hay quá tải (503) hoặc treo. Model nào quá tải/treo/hết lượt ngày → đổi ngay model Flash kế tiếp (`rank_models`, tối đa 6) và nhớ trong lần mở app (quá tải: bỏ qua 10 phút, hết lượt: 6 giờ). Chỉ khi mọi model hết lượt mới tắt AI và dùng Google Dịch. Mỗi lô dịch ~20 giây (model có "suy nghĩ"; hạ thinkingLevel không nhanh hơn ổn định → giữ mặc định).
+- Google Dịch miễn phí dùng cổng `translate.googleapis.com` (client=gtx); cổng web cũ của deep-translator bị chặn 429 → chỉ làm dự phòng cuối.
 - Gemini free: người dùng tự tạo key ở Google AI Studio (không cần thẻ). Có giới hạn lượt/phút và lượt/ngày → xử lý lỗi hết lượt bằng cách tự chuyển sang Google Dịch và báo trên UI.
 
 ## Đầu ra
@@ -81,7 +87,8 @@ Nguyên tắc: UI chỉ gọi `core`; `core` gọi `services`; mỗi service có
 
 ## Thứ tự làm (giao từng phần cho người dùng thử)
 1. Khung app + nhập link / cookies.txt / file + SRT từ **giọng nói** đạt 3 yêu cầu chất lượng — ĐÃ LÀM (nhánh `feat/srt-chat-luong`)
-2. **Dịch** AI (Gemini → Google Dịch) — code đã có, cần người dùng chạy thử
+2. **Dịch** nhiều ngôn ngữ (Gemini → Google Dịch) + bảng xem trước "Gốc | Dịch" — ĐÃ LÀM; chưa chạy thật với Gemini (người dùng chưa có key)
+2b. ~~Nhân vật + file ElevenLabs~~ — BỎ (2026-11-23): người dùng chỉ cần SRT gốc + SRT dịch; lồng tiếng làm bằng phần mềm khác. Không làm CSV ElevenLabs, Demucs, gọi API lồng tiếng.
 3. Phụ đề từ **chữ trên hình** (OCR) + chế độ Tự động
 4. Đóng gói **.exe**
 
